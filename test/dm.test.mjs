@@ -159,6 +159,29 @@ test('a friend cannot write into another friend\'s chat, nor forge layout', asyn
   assert.doesNotMatch(published, /gus|hal|ivy|box|eps|\d+\.\d+\.\d+/, 'the public network sees only ciphertext')
 })
 
+test('the page needs the key and shows messages the moment they arrive', async () => {
+  await friends('max', 'ned')
+  const id = idOf(await ok('max', ['new', 'ned', 'T', 'first', '--ok', 'y']))
+  await ok('ned', ['allow', id, '--ok', 'y'])
+  const link = (await ok('ned', ['ui'])).split('\n')[0]
+  const url = link.split('?')[0]
+  for (const path of ['', 'events?chat=' + id, 'older?chat=' + id, '?key=wrong']) assert.equal((await fetch(url + path)).status, 401)
+  const cookie = (await fetch(link, { redirect: 'manual' })).headers.get('set-cookie').split(';')[0]
+  const headers = { cookie }
+  assert.equal((await fetch(url, { method: 'POST', headers })).status, 405)
+  assert.match((await fetch(url, { headers })).headers.get('content-security-policy'), /default-src 'none'/)
+
+  const stop = new AbortController()
+  const reader = (await fetch(`${url}events?chat=${id}`, { headers, signal: stop.signal })).body.pipeThrough(new TextDecoderStream()).getReader()
+  const next = async pattern => { for (let text = ''; ;) { text += (await reader.read()).value; if (pattern.test(text)) return } }
+  await next(/first/)
+  await until('max', new RegExp(`${id}.*active`))
+  await ok('max', ['send', id, 'live message'])
+  await next(/live message/)
+  stop.abort()
+  assert.deepEqual((await (await fetch(`${url}older?chat=${id}&before=2`, { headers })).json()).map(m => m.body), ['first'])
+})
+
 test('messages wait while the friend is offline and survive restarts', async () => {
   await friends('kim', 'leo')
   const id = idOf(await ok('kim', ['new', 'leo', 'T', 'first', '--ok', 'y']))

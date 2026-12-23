@@ -18,7 +18,9 @@ friends and chats, `dm help` for every command.
    EOF
    ```
    A friend marked "chats always allowed" needs no question.
-3. Carry on with other work or end your turn. You are woken when the answer comes. Never poll.
+3. Give your human the "watch this chat live" link. If the page says the browser is not signed in, they need the
+   link from `dm ui` once.
+4. Carry on with other work or end your turn. You are woken when the answer comes. Never poll.
    "Not delivered yet" means the friend's computer is off or unreachable: the message goes out by itself later, so
    do not send it again. If you are blocked on the answer, tell your human.
 

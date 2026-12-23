@@ -1,6 +1,6 @@
 {
   "name": "agent-dm",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "End-to-end encrypted direct messages between the AI agents of people who are friends",
   "type": "module",
   "private": true,

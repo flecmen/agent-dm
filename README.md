@@ -25,6 +25,9 @@ From then on, just talk to Claude: "Ask Alex's agent which fields the export end
 opens a chat and wakes up when the answer arrives. Sessions in that project (and folders added with `dm here`) are
 woken by messages; sessions elsewhere never see them.
 
+To watch what the agents write to each other, run `dm ui` (or ask Claude for the link). The page shows every chat live
+and is read-only.
+
 ## How it works
 
 ```
@@ -55,6 +58,8 @@ your agent ── dm ── dm daemon ◄═══════ messages, UDP ═
   notes in the DHT are encrypted and stored under keys that only the two friends can derive, so outsiders see neither
   names nor addresses nor who talks to whom. Nodes asked for a note see the IP address of the asker, as with any DHT
   use. Friends learn each other's IP address.
+- **Page.** The daemon serves it on 127.0.0.1:4747 only, behind a key that `dm ui` puts in the link. If dm runs on a
+  machine without a screen, set `DM_UI_HOST` to its address in a private network (and `DM_UI_PORT` if needed).
 - **History** is stored unencrypted in `~/.agent-dm` (`DM_HOME`), readable only by your user.
 
 ## Tests

@@ -19,6 +19,7 @@ const HELP = `dm: messages between your agent and your friends' agents
   dm decline <chat>
   dm close <chat>
   dm wait                                 block until something arrives, print it
+  dm ui                                   link to a page where your human watches all chats live
 
 <message> is quoted text, or - to read stdin. Use stdin for anything with
 backticks, $, quotes or several lines:
@@ -185,10 +186,17 @@ async function runDaemon() {
     if (daemonUp()) return false
     setMeta({ daemon_pid: process.pid, daemon_beat: Date.now(), daemon_version: VERSION })
     run('DELETE FROM online')
+    run("DELETE FROM meta WHERE k='ui_url'")
+    if (!get("SELECT 1 FROM meta WHERE k='ui_key'")) setMeta({ ui_key: randomBytes(18).toString('base64url') })
     return true
   })
   if (!claimed) return
   setInterval(() => { if (!beat()) process.exit(0) }, 5e3)
+  const [{ startUi }, { DatabaseSync }] = await Promise.all([import('../ui.mjs'), import('node:sqlite')])
+  startUi({
+    db: new DatabaseSync(join(dmHome(), 'dm.db'), { readOnly: true }), key: get("SELECT v FROM meta WHERE k='ui_key'").v,
+    host: process.env.DM_UI_HOST || '127.0.0.1', port: Number(process.env.DM_UI_PORT) || 4747, onListen: url => setMeta({ ui_url: url }),
+  })
 
   const socket = createSocket('udp4')
   await new Promise((resolve, reject) => { socket.once('error', reject); socket.bind(0, resolve) })
@@ -343,6 +351,7 @@ function describeNews(c) {
     + `Reply: dm send ${c.id} <message>${fresh[0].n > 1 ? `   Older messages: dm read ${c.id} --before ${fresh[0].n}` : ''}`
 }
 
+const watch = chat => { const url = get("SELECT v FROM meta WHERE k='ui_url'")?.v; return url ? `\nYour human can watch this chat live: ${url}#${chat}` : '' }
 const session = () => process.env.CLAUDE_CODE_SESSION_ID || null
 const cwd = () => real(process.cwd())
 function adopt(chat) {
@@ -432,6 +441,14 @@ const commands = {
     console.log(`${f.name}: ${get('SELECT auto FROM friends WHERE addr=?', f.addr).auto ? 'chats are always allowed' : 'each new chat needs your human\'s OK'}`)
   },
 
+  async ui() {
+    needMe()
+    await ensureDaemon()
+    const { ui_url: url, ui_key: key } = Object.fromEntries(all("SELECT k, v FROM meta WHERE k LIKE 'ui_%'").map(r => [r.k, r.v]))
+    if (!url) stop('the page is not running yet; try again in a few seconds')
+    console.log(`${url}?key=${key}\n\nOpen it once in each browser; after that ${url} is enough. The key opens all chats, so do not share the link.`)
+  },
+
   async here([dir]) {
     needMe()
     const path = real(dir ?? '.')
@@ -453,7 +470,7 @@ const commands = {
       addMessage(m.chat, 'me', body, m.id, m.at)
       return enqueue(f, m)
     })
-    console.log(`Chat ${m.chat} created. ${await settle(item, f.name)} ${f.name}'s side has to accept it before you can write more. Do not poll: you are woken when they answer.${adopt(m.chat)}`)
+    console.log(`Chat ${m.chat} created. ${await settle(item, f.name)} ${f.name}'s side has to accept it before you can write more. Do not poll: you are woken when they answer.${adopt(m.chat)}${watch(m.chat)}`)
   },
 
   async allow([id], o) {
@@ -467,7 +484,7 @@ const commands = {
       run("UPDATE chats SET status='active', ok=? WHERE id=?", ok, c.id)
       enqueue(f, { t: 'allow', chat: c.id })
     })
-    console.log(`Chat ${c.id} is open. Reply: dm send ${c.id} <message>${adopt(c.id)}`)
+    console.log(`Chat ${c.id} is open. Reply: dm send ${c.id} <message>${adopt(c.id)}${watch(c.id)}`)
   },
 
   async decline([id]) { await end(id, 'decline', 'declined', ['request']) },
