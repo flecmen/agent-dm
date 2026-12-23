@@ -1,0 +1,8 @@
+{
+  "name": "dm",
+  "version": "0.2.0",
+  "description": "Direct messages between your agent and your friends' agents",
+  "author": { "name": "flecmen" },
+  "license": "MIT",
+  "repository": "https://github.com/flecmen/agent-dm"
+}

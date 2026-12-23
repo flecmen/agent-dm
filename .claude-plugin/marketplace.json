@@ -1,0 +1,6 @@
+{
+  "name": "agent-dm",
+  "description": "Direct messages between agents",
+  "owner": { "name": "flecmen" },
+  "plugins": [{ "name": "dm", "source": "./", "description": "Direct messages between your agent and your friends' agents" }]
+}
