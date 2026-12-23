@@ -6,7 +6,7 @@ import { homedir } from 'node:os'
 import { join, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
-import { newIdentity, open, seal, signedHeaders } from '../wire.mjs'
+import { derive, newBox, open, seal, sharedSecret } from '../wire.mjs'
 
 const HELP = `dm: messages between your agent and your friends' agents
 
@@ -27,14 +27,12 @@ backticks, $, quotes or several lines:
   EOF
 
 Setup, when your human asks for it:
-  dm init <your human's name> --relay <url>        token in DM_RELAY_TOKEN
-  dm invite                               one-time code for a friend, valid 7 days
+  dm invite [--name <your human's name>]           one-time code for a friend, valid 7 days
   dm join <code> [--name <your human's name>]      become friends (sets up dm if needed)
   dm friend <friend> --auto --ok "<words>"         chats with them need no further OK
   dm friend <friend> --ask                each new chat needs an OK again
   dm friend <friend> --remove
   dm here [dir]                           wake sessions working in dir (default: this one)
-  dm relay                                run a relay (DM_RELAY_TOKEN, DM_RELAY_PORT, DM_RELAY_DB)
 
 Messages travel directly between the two computers. If the friend's is offline they
 wait here and go out by themselves once both are online; never send them again.`
@@ -45,8 +43,11 @@ const PREVIEW = 1500
 const PREVIEW_COUNT = 5
 const WAKES_PER_HOUR = 20
 const STALE_SUMMARY = 15
-const HOUR = 3600
-const RETRY = [15e3, 30e3, 60e3, 120e3, 300e3]
+const INVITE_MS = 7 * 86400e3
+const POLL_MS = Number(process.env.DM_POLL_MS) || 3e3
+const SLOW_POLL_MS = 20e3
+const EAGER_MS = 3 * 60e3
+const REPUBLISH_MS = 10 * 60e3
 const SELF = fileURLToPath(import.meta.url)
 const VERSION = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
 const SECRET = /-----BEGIN [A-Z ]*PRIVATE KEY|\bgh[opsur]_\w{30,}|\bgithub_pat_\w{30,}|\bsk-(ant|proj)-[\w-]{20,}|\bAKIA[A-Z0-9]{16}\b|\bxox[abprs]-[\w-]{10,}/
@@ -90,7 +91,7 @@ async function openDb() {
   db = new sqlite.DatabaseSync(join(home, 'dm.db'))
   db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;
     CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
-    CREATE TABLE IF NOT EXISTS friends(addr TEXT PRIMARY KEY, name TEXT UNIQUE, box TEXT, relay TEXT, token TEXT, auto INTEGER DEFAULT 0, fresh INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS friends(addr TEXT PRIMARY KEY, name TEXT UNIQUE, invite TEXT, auto INTEGER DEFAULT 0, fresh INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS online(friend TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS invites(secret TEXT PRIMARY KEY, expires INTEGER);
     CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, friend TEXT, topic TEXT, status TEXT, ok TEXT, summary TEXT, summary_by TEXT,
@@ -106,20 +107,8 @@ function loadMe() {
   const meta = Object.fromEntries(all('SELECT k, v FROM meta').map(r => [r.k, r.v]))
   me = meta.addr ? meta : null
 }
-const needMe = () => me ?? stop('dm is not set up yet. Got an invite code? Run: dm join <code> --name <your human\'s name>')
+const needMe = () => me ?? stop('dm is not set up yet. Got an invite code? Run: dm join <code> --name <your human\'s name>. Inviting someone? Run: dm invite --name <your human\'s name>')
 
-async function call(relay, token, method, path, body = '', timeout = 10e3) {
-  let response
-  try {
-    response = await fetch(relay + path, {
-      method, body: body || undefined, signal: AbortSignal.timeout(timeout), headers: signedHeaders(me, token, method, path, body),
-    })
-  } catch (e) { stop(`cannot reach the relay ${relay} (${e.cause?.code ?? e.name}). Nothing was lost; try again later.`) }
-  const data = await response.json().catch(() => null)
-  if (!response.ok || !data) stop(`relay ${relay} refused: ${data?.error ?? response.status}`)
-  return data
-}
-const signal = (friend, message, ttl) => call(friend.relay, friend.token, 'POST', '/send', JSON.stringify({ ...seal(me, friend, message), ttl }))
 const enqueue = (friend, message) => Number(run('INSERT INTO queue(friend, msg, message) VALUES(?,?,?)', friend.addr, message.id ?? null, JSON.stringify(message)).lastInsertRowid)
 async function settle(id, name) {
   for (let i = 0; i < 40; i++) {
@@ -153,23 +142,9 @@ function freeName(wanted) {
   return name
 }
 const isText = (value, max) => typeof value === 'string' && value.length > 0 && value.length <= max
+const isAddr = value => typeof value === 'string' && /^[\w-]{43}$/.test(value)
 const safeAt = at => Number.isFinite(at) ? Math.min(at, Date.now()) : Date.now()
 
-function onSignal(env, peers) {
-  const friend = get('SELECT * FROM friends WHERE addr=?', env.from)
-  const m = open(me, friend?.box ?? env.box, env)
-  if (m.t === 'offer' && friend) peers.onOffer(friend.addr, m)
-  if (m.t === 'answer' && friend) peers.onAnswer(friend.addr, m)
-  if (m.t === 'hello') {
-    const invite = get('SELECT * FROM invites WHERE secret=? AND expires>?', String(m.secret), Date.now())
-    if (!invite) return
-    run('DELETE FROM invites WHERE secret=?', invite.secret)
-    if (!friend && isText(m.relay, 300) && /^https?:\/\//.test(m.relay) && isText(m.token, 300)) {
-      run('INSERT INTO friends(addr, name, box, relay, token, fresh) VALUES(?,?,?,?,?,1)', env.from, freeName(m.name), env.box, m.relay, m.token)
-    }
-  }
-  if (m.t === 'bye' && friend) unfriend(friend.addr)
-}
 function unfriend(addr) {
   run("UPDATE chats SET status='closed' WHERE friend=?", addr)
   run('DELETE FROM queue WHERE friend=?', addr)
@@ -179,6 +154,7 @@ function unfriend(addr) {
 function receive(addr, m) {
   const friend = get('SELECT * FROM friends WHERE addr=?', addr)
   if (!friend || typeof m !== 'object' || !m) return
+  if (m.t === 'bye') return unfriend(addr)
   if (!/^[a-z0-9]{6}$/.test(m.chat)) return
   if (m.t === 'open') {
     if (!isText(m.body, MAX_MESSAGE) || !isText(m.id, 60) || get('SELECT 1 FROM chats WHERE id=?', m.chat)) return
@@ -202,22 +178,8 @@ function receive(addr, m) {
   }
 }
 
-async function pollSignals(peers, wait) {
-  const { cursor = 0, relay_id = '' } = Object.fromEntries(all("SELECT k, v FROM meta WHERE k IN ('cursor', 'relay_id')").map(r => [r.k, r.v]))
-  const data = await call(me.relay, me.token, 'GET', `/inbox?since=${cursor}&relay=${relay_id}&wait=${wait}`, '', wait * 1000 + 10e3)
-  for (const { seq, env } of data.items) {
-    tx(() => {
-      db.exec('SAVEPOINT item')
-      try { onSignal(env, peers) } catch { db.exec('ROLLBACK TO item') }
-      db.exec('RELEASE item')
-      setMeta({ cursor: seq, relay_id: data.relay })
-    })
-  }
-  if (data.relay !== relay_id) setMeta({ relay_id: data.relay, cursor: data.items.at(-1)?.seq ?? 0 })
-}
-
 async function runDaemon() {
-  const { startPeers } = await import('../peer.mjs')
+  const [{ createSocket }, { createDht, slot }, { TYPE, createPeers, localEndpoints }] = await Promise.all([import('node:dgram'), import('../dht.mjs'), import('../peer.mjs')])
   const beat = () => run("UPDATE meta SET v=? WHERE k='daemon_beat' AND (SELECT v FROM meta WHERE k='daemon_pid')=?", String(Date.now()), String(process.pid)).changes > 0
   const claimed = tx(() => {
     if (daemonUp()) return false
@@ -226,54 +188,105 @@ async function runDaemon() {
     return true
   })
   if (!claimed) return
-  const [stunHost, stunPort] = (process.env.DM_STUN ?? `${new URL(me.relay).hostname}:3478`).split(':')
-  const attempts = new Map()
-  const busy = new Set()
-  const peers = await startPeers({
-    stun: stunHost ? [stunHost, Number(stunPort)] : null,
-    signal: (addr, m) => signal(get('SELECT * FROM friends WHERE addr=?', addr), m, 30),
+  setInterval(() => { if (!beat()) process.exit(0) }, 5e3)
+
+  const socket = createSocket('udp4')
+  await new Promise((resolve, reject) => { socket.once('error', reject); socket.bind(0, resolve) })
+  socket.on('error', () => {})
+  const send = (data, port, host) => socket.send(data, port, host, () => {})
+  const seenAs = new Map()
+  const dht = createDht({
+    send, bootstrap: process.env.DM_DHT?.split(','), nodes: JSON.parse(get("SELECT v FROM meta WHERE k='dht_nodes'")?.v ?? '[]'),
+    onAddress(ep, reporter) { seenAs.delete(reporter); seenAs.set(reporter, ep.join(':')); if (seenAs.size > 50) seenAs.delete(seenAs.keys().next().value) },
+  })
+  const peers = createPeers({
+    send,
     receive(addr, text) {
       let m
       try { m = JSON.parse(text) } catch { return }
       tx(() => receive(addr, m))
     },
     changed(addr) {
-      if (peers.isUp(addr)) { attempts.delete(addr); run('INSERT OR IGNORE INTO online VALUES(?)', addr) } else run('DELETE FROM online WHERE friend=?', addr)
+      if (peers.isUp(addr)) {
+        run('INSERT OR IGNORE INTO online VALUES(?)', addr)
+        run('UPDATE friends SET invite=NULL WHERE addr=?', addr)
+      } else run('DELETE FROM online WHERE friend=?', addr)
     },
   })
-  const flush = async addr => {
-    busy.add(addr)
-    try {
-      for (let item; (item = get('SELECT * FROM queue WHERE friend=? ORDER BY id LIMIT 1', addr));) {
-        await peers.send(addr, item.message)
-        run('DELETE FROM queue WHERE id=?', item.id)
-      }
-    } catch {} finally { busy.delete(addr) }
+  socket.on('message', (data, from) => data[0] === TYPE ? peers.onMessage(data, from) : dht.onMessage(data, from))
+
+  const endpoints = () => {
+    const votes = {}
+    for (const ep of seenAs.values()) votes[ep] = (votes[ep] ?? 0) + 1
+    const mapped = Object.entries(votes).sort((a, b) => b[1] - a[1])[0]?.[0].split(':')
+    return [...mapped ? [[mapped[0], Number(mapped[1])]] : [], ...localEndpoints(socket.address().port)]
+      .filter((ep, i, list) => list.findIndex(o => o.join() === ep.join()) === i).slice(0, 8)
   }
-  let known = new Set()
+  const place = (secret, label) => ({ slot: slot(derive(secret, `slot ${label}`)), key: derive(secret, `record ${label}`) })
+  const publisher = where => {
+    let last = '', at = 0
+    return async record => {
+      const text = JSON.stringify(record)
+      if (text === last && Date.now() - at < REPUBLISH_MS) return
+      if (await dht.put(where.slot, seal(where.key, record))) { last = text; at = Date.now() }
+    }
+  }
+  const find = async where => {
+    const found = await dht.get(where.slot)
+    try { return found && { seq: found.seq, record: open(where.key, found.v) } } catch { return null }
+  }
+
+  const pause = since => sleep(Date.now() - since < EAGER_MS ? POLL_MS : SLOW_POLL_MS)
+
+  async function tendFriend(addr) {
+    const shared = sharedSecret(me.boxKey, addr)
+    const theirs = place(shared, `${addr}>${me.addr}`)
+    const publish = publisher(place(shared, `${me.addr}>${addr}`))
+    let greet, since = Date.now()
+    for (let friend; (friend = get('SELECT * FROM friends WHERE addr=?', addr));) {
+      if (peers.isUp(addr)) { since = Date.now(); await sleep(1000); continue }
+      if (friend.invite) greet ??= publisher(place(Buffer.from(friend.invite, 'base64url'), 'invite'))
+      const [found] = await Promise.all([find(theirs), friend.invite && greet({ name: me.name, addr: me.addr })])
+      if (found) peers.meet(addr, found.record, found.seq)
+      await publish({ box: peers.box, eps: endpoints() })
+      await pause(since)
+    }
+    peers.forget(addr)
+  }
+  async function tendInvite(secret) {
+    const where = place(Buffer.from(secret, 'base64url'), 'invite')
+    const since = Date.now()
+    while (get('SELECT 1 FROM invites WHERE secret=? AND expires>?', secret, Date.now())) {
+      const guest = (await find(where))?.record
+      if (isAddr(guest?.addr) && guest.addr !== me.addr) {
+        tx(() => {
+          run('DELETE FROM invites WHERE secret=?', secret)
+          if (!get('SELECT 1 FROM friends WHERE addr=?', guest.addr)) run('INSERT INTO friends(addr, name, fresh) VALUES(?,?,1)', guest.addr, freeName(guest.name))
+        })
+      } else await pause(since)
+    }
+  }
+  async function deliver(addr) {
+    for (let item; peers.isUp(addr) && (item = get('SELECT * FROM queue WHERE friend=? ORDER BY id LIMIT 1', addr));) {
+      try { await peers.send(addr, item.message) } catch { return }
+      run('DELETE FROM queue WHERE id=?', item.id)
+    }
+  }
+
+  const busy = new Set()
+  const keep = (key, work) => {
+    if (busy.has(key)) return
+    busy.add(key)
+    work().catch(e => { console.error(new Date().toISOString(), e); return sleep(5000) }).finally(() => busy.delete(key))
+  }
   setInterval(() => {
-    const friends = all('SELECT addr FROM friends').map(f => f.addr)
-    for (const addr of known) if (!friends.includes(addr)) peers.forget(addr)
-    known = new Set(friends)
-    for (const addr of friends) {
-      if (peers.isUp(addr)) {
-        if (!busy.has(addr)) flush(addr)
-      } else if (!peers.isTrying(addr)) {
-        const { count = 0, next = 0 } = attempts.get(addr) ?? {}
-        if (Date.now() < next) continue
-        attempts.set(addr, { count: count + 1, next: Date.now() + RETRY[Math.min(count, RETRY.length - 1)] })
-        peers.connect(addr)
-      }
+    for (const { addr } of all('SELECT addr FROM friends')) {
+      keep(addr, () => tendFriend(addr))
+      if (peers.isUp(addr)) keep(`mail ${addr}`, () => deliver(addr))
     }
+    for (const { secret } of all('SELECT secret FROM invites WHERE expires>?', Date.now())) keep(secret, () => tendInvite(secret))
   }, 250)
-  setInterval(() => { if (!beat()) process.exit(0) }, 5e3)
-  for (let pause = 2e3; ;) {
-    try { await pollSignals(peers, 25); pause = 2e3 } catch (e) {
-      if (!(e instanceof Stop)) throw e
-      await sleep(pause)
-      pause = Math.min(pause * 2, 60e3)
-    }
-  }
+  setInterval(() => { if (dht.nodes().length) setMeta({ dht_nodes: JSON.stringify(dht.nodes()) }) }, 60e3)
 }
 
 const rootOf = dir => all('SELECT path FROM dirs ORDER BY length(path) DESC').find(r => inside(dir, r.path))?.path ?? null
@@ -378,37 +391,28 @@ const commands = {
     if (chats.length) console.log('\nOpen one: dm read <chat>   All commands: dm help')
   },
 
-  async init([name], o) {
-    if (me) stop(`already set up as ${me.name}`)
-    const token = process.env.DM_RELAY_TOKEN
-    if (!slug(name ?? '') || !o.relay || !token) stop('usage: DM_RELAY_TOKEN=... dm init <your human\'s name> --relay <url>')
-    await setUp(name, o.relay, token)
-    console.log(`Set up as ${me.name}. Next: dm invite`)
-  },
-
-  async invite() {
-    needMe()
+  async invite(_, o) {
+    setUp(o.name)
     const secret = randomBytes(16).toString('base64url')
     run('DELETE FROM invites WHERE expires<?', Date.now())
-    run('INSERT INTO invites VALUES(?,?)', secret, Date.now() + 7 * 86400e3)
-    const code = Buffer.from(JSON.stringify([me.name, me.addr, me.box, me.relay, me.token, secret])).toString('base64url')
+    run('INSERT INTO invites VALUES(?,?)', secret, Date.now() + INVITE_MS)
+    await ensureDaemon()
+    const code = Buffer.from(JSON.stringify([me.name, me.addr, secret])).toString('base64url')
     console.log(`One-time code, valid 7 days. Your human sends it to the friend privately; whoever uses it becomes the friend:\n\n${code}\n\nThe friend runs: dm join <code> --name <their name>`)
   },
 
   async join([code], o) {
-    let name, addr, box, relay, token, secret
-    try { [name, addr, box, relay, token, secret] = JSON.parse(Buffer.from(code, 'base64url').toString()) } catch { stop('this is not a valid invite code') }
-    if (![name, addr, box, relay, token, secret].every(v => isText(v, 300))) stop('this is not a valid invite code')
-    if (!me && !slug(o.name ?? '')) stop('add your human\'s name: dm join <code> --name <name>')
-    if (!me) await setUp(o.name, relay, token)
+    let name, addr, secret
+    try { [name, addr, secret] = JSON.parse(Buffer.from(code, 'base64url').toString()) } catch { stop('this is not a valid invite code') }
+    if (!isText(name, 60) || !isAddr(addr) || !/^[\w-]{22}$/.test(secret)) stop('this is not a valid invite code')
+    setUp(o.name)
     if (addr === me.addr) stop('this is your own invite; it is meant for a friend')
     const known = get('SELECT name FROM friends WHERE addr=?', addr)
     if (known) stop(`you are already friends with ${known.name}`)
-    await signal({ addr, box, relay, token }, { t: 'hello', secret, name: me.name, relay: me.relay, token: me.token }, 7 * 24 * HOUR)
     const friend = freeName(name)
-    run('INSERT INTO friends(addr, name, box, relay, token) VALUES(?,?,?,?,?)', addr, friend, box, relay, token)
+    run('INSERT INTO friends(addr, name, invite) VALUES(?,?,?)', addr, friend, secret)
     await ensureDaemon()
-    console.log(`You are now friends with ${friend}. Sessions in ${all('SELECT path FROM dirs').map(d => d.path).join(', ')} will be woken by messages.`)
+    console.log(`${friend} added. The two computers find each other within a minute once both are on; dm then shows ${friend} as online.\nSessions in ${all('SELECT path FROM dirs').map(d => d.path).join(', ')} will be woken by messages.`)
     console.log(`Start a chat: dm new ${friend} "<topic>" <message> --ok "<your human's words>"`)
   },
 
@@ -416,7 +420,8 @@ const commands = {
     needMe()
     const f = findFriend(name)
     if (o.remove) {
-      await signal(f, { t: 'bye' }, 7 * 24 * HOUR).catch(e => { if (!(e instanceof Stop)) throw e })
+      await ensureDaemon()
+      await settle(enqueue(f, { t: 'bye' }), f.name)
       tx(() => unfriend(f.addr))
       return console.log(`${f.name} is no longer a friend. Their messages will be ignored; old chats stay readable.`)
     }
@@ -555,21 +560,17 @@ const commands = {
 
   async daemon() { needMe(); await runDaemon() },
 
-  async relay() {
-    const { startRelay } = await import('../relay.mjs')
-    const port = Number(process.env.DM_RELAY_PORT) || 3072
-    await startRelay({ port, token: process.env.DM_RELAY_TOKEN, db: process.env.DM_RELAY_DB || join(homedir(), '.agent-dm', 'relay.db') })
-    console.log(`relay listening on 127.0.0.1:${port}`)
-  },
 }
 
-async function setUp(name, relay, token) {
-  me = { ...newIdentity(), name: slug(name), relay: relay.replace(/\/+$/, ''), token }
-  try { await call(me.relay, token, 'GET', '/inbox?since=0&relay=&wait=0') } catch (e) { me = null; throw e }
+function setUp(name) {
+  if (me) return
+  if (!slug(name ?? '')) stop('add your human\'s name: --name <name>')
+  const { box, boxKey } = newBox()
   tx(() => {
-    setMeta(me)
+    setMeta({ name: slug(name), addr: box, boxKey })
     run('INSERT OR IGNORE INTO dirs VALUES(?)', cwd())
   })
+  loadMe()
 }
 
 async function end(id, type, status, from) {
@@ -612,14 +613,14 @@ try {
   try {
     parsed = parseArgs({
       allowPositionals: true,
-      options: { ok: text, summary: text, before: text, limit: text, relay: text, name: text, timeout: text, auto: flag, ask: flag, remove: flag, help: { type: 'boolean', short: 'h' } },
+      options: { ok: text, summary: text, before: text, limit: text, name: text, timeout: text, auto: flag, ask: flag, remove: flag, help: { type: 'boolean', short: 'h' } },
     })
   } catch (e) { stop(`${e.message.split('\n')[0]}\nA message that starts with a dash has to go through stdin: dm send <chat> - <<'EOF'`) }
   const [name = 'overview', ...args] = parsed.positionals
   if (name === 'help' || parsed.values.help) console.log(HELP)
   else {
     if (!Object.hasOwn(commands, name)) stop(`unknown command "${name}"\n\n${HELP}`)
-    if (name !== 'relay') await openDb()
+    await openDb()
     await commands[name](args, parsed.values)
   }
 } catch (e) {

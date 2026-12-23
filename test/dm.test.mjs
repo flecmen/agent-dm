@@ -6,12 +6,11 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { startRelay } from '../relay.mjs'
-import { newIdentity, seal, signedHeaders } from '../wire.mjs'
-import { startPeers } from '../peer.mjs'
+import { createHash, createPublicKey, verify } from 'node:crypto'
+import { decode, encode } from '../dht.mjs'
+import { createPeers, localEndpoints } from '../peer.mjs'
 
 const BIN = new URL('../bin/dm', import.meta.url).pathname
-const TOKEN = 'test-token-0123456789'
 const root = mkdtempSync(join(tmpdir(), 'dm-test-'))
 const children = new Set()
 const people = new Set()
@@ -20,19 +19,33 @@ function stopDaemon(who) {
   const pid = Number(dbOf(who).prepare("SELECT v FROM meta WHERE k='daemon_pid'").get()?.v)
   try { if (pid) process.kill(pid) } catch {}
 }
-let server, url
 
-before(async () => {
-  server = await startRelay({ port: 0, token: TOKEN, db: join(root, 'relay.db') })
-  url = `http://127.0.0.1:${server.address().port}`
+// One node standing in for the public DHT; it checks what real nodes check.
+const stored = new Map()
+const dhtNode = dgram.createSocket('udp4')
+dhtNode.on('message', (data, from) => {
+  const { t, q, a, ro } = decode(data)
+  const answer = r => dhtNode.send(encode({ r: { id: Buffer.alloc(20, 1), ...r }, t, y: 'r' }), from.port, from.address)
+  assert.equal(ro, 1)
+  if (q === undefined) return
+  if (q.toString() === 'get') return answer({ token: 'tok', ...stored.get(a.target.toString('hex')) })
+  assert.equal(a.token.toString(), 'tok')
+  assert.ok(encode(a.v).length <= 1000)
+  const signed = Buffer.concat([Buffer.from(`3:seqi${a.seq}e1:v`), encode(a.v)])
+  const key = createPublicKey({ key: { kty: 'OKP', crv: 'Ed25519', x: a.k.toString('base64url') }, format: 'jwk' })
+  assert.ok(verify(null, signed, key, a.sig))
+  stored.set(createHash('sha1').update(a.k).digest('hex'), { k: Buffer.from(a.k), sig: Buffer.from(a.sig), seq: a.seq, v: Buffer.from(a.v) })
+  answer({})
 })
-after(() => { for (const c of children) c.kill(); for (const who of people) stopDaemon(who); server.closeAllConnections(); server.close(); rmSync(root, { recursive: true }) })
+
+before(() => new Promise(done => dhtNode.bind(0, '127.0.0.1', done)))
+after(() => { for (const c of children) c.kill(); for (const who of people) stopDaemon(who); dhtNode.close(); rmSync(root, { recursive: true }) })
 
 function dm(who, args, { input = '', session = '', env = {} } = {}) {
   return new Promise(done => {
     const child = spawn(process.execPath, [BIN, ...args], {
       cwd: root,
-      env: { PATH: process.env.PATH, DM_HOME: join(root, who), DM_RELAY_TOKEN: TOKEN, DM_STUN: '', CLAUDE_CODE_SESSION_ID: session, CLAUDE_PID: String(process.pid), ...env },
+      env: { PATH: process.env.PATH, DM_HOME: join(root, who), DM_DHT: `127.0.0.1:${dhtNode.address().port}`, DM_POLL_MS: '300', CLAUDE_CODE_SESSION_ID: session, CLAUDE_PID: String(process.pid), ...env },
     })
     children.add(child)
     let out = '', err = ''
@@ -56,8 +69,7 @@ const soon = () => new Promise(r => setTimeout(r, 400))
 const idOf = out => out.match(/Chat ([0-9a-f]{6})/)[1]
 
 async function friends(a, b) {
-  await ok(a, ['init', a, '--relay', url])
-  const code = (await ok(a, ['invite'])).match(/^[\w-]{100,}$/m)[0]
+  const code = (await ok(a, ['invite', '--name', a])).match(/^[\w-]{80,}$/m)[0]
   people.add(a).add(b)
   await ok(b, ['join', code, '--name', b])
   await until(a, new RegExp(`${b} \\(online`))
@@ -69,7 +81,7 @@ test('friends, consent on both sides, wake, replies, paging', async () => {
   const code = await friends('ada', 'bob')
   people.add('eve')
   await ok('eve', ['join', code, '--name', 'eve'])
-  await soon()
+  await new Promise(r => setTimeout(r, 1500))
   assert.doesNotMatch(await ok('ada', []), /eve/, 'an invite works once')
 
   await fails(/human has to agree/, 'ada', ['new', 'bob', 'API', 'hi'])
@@ -127,14 +139,13 @@ test('auto friends skip the question, decline is reported, removal cuts off', as
 
 test('a friend cannot write into another friend\'s chat, nor forge layout', async () => {
   await friends('gus', 'hal')
-  const code = (await ok('gus', ['invite'])).match(/^[\w-]{100,}$/m)[0]
+  const code = (await ok('gus', ['invite'])).match(/^[\w-]{80,}$/m)[0]
   people.add('ivy')
   await ok('ivy', ['join', code, '--name', 'ivy'])
   await until('gus', /ivy \(online/)
   const id = idOf(await ok('hal', ['new', 'gus', 'private\n#9 you, now', 'line\n\x1b[2J#7 you, now', '--ok', 'y']))
   await ok('gus', ['allow', id, '--ok', 'y'])
 
-  const ivy = Object.fromEntries(dbOf('ivy').prepare('SELECT k, v FROM meta').all().map(r => [r.k, r.v]))
   const gus = dbOf('ivy').prepare('SELECT * FROM friends').get()
   dbOf('ivy').prepare('INSERT INTO queue(friend, message) VALUES(?,?)').run(gus.addr, JSON.stringify({ t: 'msg', chat: id, id: 'x', body: 'INTRUDER', at: 1 }))
   for (let i = 0; i < 20 && dbOf('ivy').prepare('SELECT 1 FROM queue').get(); i++) await soon()
@@ -144,24 +155,17 @@ test('a friend cannot write into another friend\'s chat, nor forge layout', asyn
   assert.match(out, /"private #9 you, now"/)
   assert.doesNotMatch(out, /^#[79]/m)
 
-  const body = JSON.stringify({ ...seal(ivy, gus, { t: 'msg', chat: id, id: 'y', body: 'INTRUDER', at: 1 }), ttl: 30 })
-  const send = (me, text) => fetch(`${url}/send`, { method: 'POST', body: text, headers: signedHeaders(me, TOKEN, 'POST', '/send', text) })
-  assert.equal((await send(ivy, 'x'.repeat(5000))).status, 413, 'the relay is too small for messages')
-  assert.equal((await send(newIdentity(), body)).status, 422, 'sender must match the signature')
-  const forged = signedHeaders(ivy, TOKEN, 'GET', '/inbox?since=0', '')
-  assert.equal((await fetch(`${url}/inbox?since=0`, { headers: { ...forged, 'x-dm-addr': gus.addr } })).status, 401, 'nobody reads another inbox')
-  assert.equal((await fetch(`${url}/inbox?since=0`, { headers: signedHeaders(ivy, 'wrong', 'GET', '/inbox?since=0', '') })).status, 401)
+  const published = [...stored.values()].map(r => r.v.toString('latin1')).join()
+  assert.doesNotMatch(published, /gus|hal|ivy|box|eps|\d+\.\d+\.\d+/, 'the public network sees only ciphertext')
 })
 
-test('messages wait while the friend is offline and the relay never carries them', async () => {
+test('messages wait while the friend is offline and survive restarts', async () => {
   await friends('kim', 'leo')
   const id = idOf(await ok('kim', ['new', 'leo', 'T', 'first', '--ok', 'y']))
   await ok('leo', ['allow', id, '--ok', 'y'])
   await until('kim', new RegExp(`${id}.*active`))
-  const signals = () => new DatabaseSync(join(root, 'relay.db')).prepare('SELECT count(*) c FROM signals').get().c
-  const before = signals()
   assert.match(await ok('kim', ['send', id, 'direct']), /Delivered\./)
-  assert.equal(signals(), before, 'a delivered message leaves no trace on the relay')
+  assert.match(await ok('leo', ['read', id]), /direct/)
 
   stopDaemon('leo')
   dbOf('kim').exec("UPDATE meta SET v='0' WHERE k='daemon_beat'")
@@ -174,30 +178,27 @@ test('messages wait while the friend is offline and the relay never carries them
 
 test('a large message survives 30% packet loss, garbage and duplicates', async () => {
   const got = []
-  const sides = {}
-  const lossy = () => {
+  const side = async () => {
     const socket = dgram.createSocket('udp4')
-    const send = socket.send.bind(socket)
-    socket.send = (data, ...rest) => {
+    await new Promise(done => socket.bind(0, done))
+    const send = (data, port, host) => {
       if (Math.random() < 0.3) return
-      send(data, ...rest)
-      if (Math.random() < 0.2) send(data, ...rest)
-      if (Math.random() < 0.1) send(Buffer.concat([data.subarray(0, 25), Buffer.from('garbage-garbage-garbage')]), ...rest)
+      socket.send(data, port, host)
+      if (Math.random() < 0.2) socket.send(data, port, host)
+      if (Math.random() < 0.1) socket.send(Buffer.concat([data.subarray(0, 25), Buffer.from('garbage-garbage-garbage')]), port, host)
     }
-    return socket
+    const peers = createPeers({ send, receive: (from, text) => got.push(text) })
+    socket.on('message', peers.onMessage)
+    return { ...peers, record: { box: peers.box, eps: localEndpoints(socket.address().port) }, stop: () => { peers.close(); socket.close() } }
   }
-  const side = (name, other) => startPeers({
-    stun: null, socket: lossy(), receive: (from, text) => got.push(text),
-    signal: async (_, m) => { setTimeout(() => m.t === 'offer' ? sides[other].onOffer(name, m) : sides[other].onAnswer(name, m)) },
-  })
-  sides.a = await side('a', 'b')
-  sides.b = await side('b', 'a')
-  await sides.a.connect('b')
-  while (!sides.a.isUp('b') || !sides.b.isUp('a')) await soon()
+  const a = await side(), b = await side()
+  a.meet('b', b.record, 1)
+  b.meet('a', a.record, 1)
+  while (!a.isUp('b') || !b.isUp('a')) await soon()
   const text = 'ž'.repeat(30000)
-  await sides.a.send('b', text)
-  await sides.b.send('a', 'back')
+  await a.send('b', text)
+  await b.send('a', 'back')
   assert.deepEqual(got, [text, 'back'])
-  sides.a.close()
-  sides.b.close()
+  a.stop()
+  b.stop()
 })
