@@ -15,6 +15,9 @@
   --soft: light-dark(#586663, #9aaba7);
   --mine: light-dark(#0b7a6b, #4fc7b4);
   --theirs: light-dark(#a84c17, #eb9a63);
+  --p1: light-dark(#2f5bc4, #93b4ff);
+  --p2: light-dark(#8a35a8, #d99af0);
+  --p3: light-dark(#7a6200, #d9bf55);
   --code: light-dark(#eaefed, #111615);
   --focus: light-dark(#1f5fd6, #8ab4ff);
 }
@@ -37,6 +40,7 @@ nav h1 { padding: 1rem; font-size: 1rem; }
 .small { color: var(--soft); font-size: .8125rem; }
 .clip { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .wait { color: var(--theirs); font-weight: 600; }
+.person { display: inline-block; margin-right: .75rem; }
 .dot::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-right: .35rem; border-radius: 50%; border: 1px solid var(--soft); }
 .dot.on::before { background: var(--mine); border-color: var(--mine); }
 
@@ -51,6 +55,10 @@ summary { cursor: pointer; width: fit-content; }
 #list { max-width: 52rem; margin: 0 auto; }
 .day { margin: 1.25rem 0 .75rem; text-align: center; }
 .msg { width: fit-content; max-width: min(88%, 75ch); margin: 0 0 .75rem; padding: .6rem .85rem .7rem; background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--theirs); border-radius: 3px 10px 10px 3px; }
+/* In a group each person has a colour of their own. */
+.p1 { --theirs: var(--p1); }
+.p2 { --theirs: var(--p2); }
+.p3 { --theirs: var(--p3); }
 .msg.me { margin-left: auto; border-left: 1px solid var(--line); border-right: 3px solid var(--mine); border-radius: 10px 3px 3px 10px; }
 .msg .who { font-weight: 600; color: var(--theirs); }
 .msg.me .who { color: var(--mine); }
@@ -87,7 +95,7 @@ button:hover { border-color: var(--soft); }
   <header hidden>
     <a id="back" href="#">← All chats</a>
     <h2 id="topic"></h2>
-    <p class="small"><span id="friend" class="dot"></span> · <span id="status"></span></p>
+    <p class="small"><span id="people"></span><span id="status"></span></p>
     <p class="small" id="ok"></p>
     <details open id="about"><summary class="small" id="by"></summary><div id="summary"></div></details>
   </header>
@@ -111,8 +119,16 @@ const time = at => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute
 const day = at => new Date(at).toLocaleDateString([], { weekday: 'long', day: 'numeric', month: 'long' })
 const when = at => new Date(at).toDateString() === new Date().toDateString() ? time(at) : new Date(at).toLocaleDateString([], { day: 'numeric', month: 'short' })
 const states = c => ({
-  request: 'waiting for your OK: tell your agent yes or no', waiting: `waiting for ${c.friend}'s OK`, active: 'active', declined: 'declined', closed: 'closed',
+  request: 'waiting for your OK: tell your agent yes or no', waiting: `waiting for the OK of ${c.people.filter(p => p.status === 'waiting').map(p => p.name).join(', ')}`, active: 'active', declined: 'declined', closed: 'closed',
 })[c.status]
+
+const who = (c, addr) => c.people.find(p => p.addr === addr)?.name ?? 'someone'
+const colour = (c, addr) => ` p${Math.max(0, c.people.findIndex(p => p.addr === addr)) % 4}`
+const people = c => c.people.map(p => {
+  const inChat = ['active', 'waiting'].includes(p.status) || c.people.length === 1
+  const note = !inChat ? p.status : c.people.length > 1 && p.status === 'waiting' ? 'not accepted yet' : p.online ? 'online' : 'offline'
+  return el('span', `person dot${p.online && inChat ? ' on' : ''}`, `${p.name} (${note})`)
+})
 
 let source, open, state, messages
 
@@ -135,8 +151,8 @@ function drawChats() {
     const link = el('a', '', el('div', 'row', el('span', 'topic', c.topic), el('span', 'small', when(c.last))))
     link.href = `#${c.id}`
     if (c.id === open) link.setAttribute('aria-current', 'page')
-    link.append(el('div', `small dot${c.online ? ' on' : ''}`, `${c.friend ?? 'former friend'}, ${c.online ? 'online' : 'offline'}`))
-    link.append(c.status === 'active' ? el('div', 'small clip', `${c.lastBy === 'me' ? 'you: ' : ''}${c.preview}`) : el('div', `small${c.status === 'request' ? ' wait' : ''}`, states(c)))
+    link.append(el('div', 'small', ...people(c)))
+    link.append(c.status === 'active' ? el('div', 'small clip', `${c.lastBy === 'me' ? 'you: ' : c.people.length > 1 && c.lastBy !== 'event' ? `${who(c, c.lastBy)}: ` : ''}${c.preview}`) : el('div', `small${c.status === 'request' ? ' wait' : ''}`, states(c)))
     return el('li', '', link)
   }))
 }
@@ -151,8 +167,7 @@ function drawHead(c) {
     return
   }
   $('topic').textContent = c.topic
-  $('friend').textContent = `${c.friend ?? 'former friend'} (${c.online ? 'online' : 'offline'})`
-  $('friend').classList.toggle('on', !!c.online)
+  $('people').replaceChildren(...people(c))
   $('status').textContent = states(c)
   $('ok').hidden = !c.ok
   $('ok').textContent = `Your OK: ${c.ok}`
@@ -170,8 +185,9 @@ function drawMessages(c) {
     if (m.author === 'event') { nodes.push(el('p', 'event small', m.body)); continue }
     m.node ??= rich(m.body)
     const mine = m.author === 'me'
-    const late = state.undelivered.includes(m.n)
-    nodes.push(el('article', `msg${mine ? ' me' : ''}`, el('div', 'row', el('span', 'who', mine ? `${state.me}'s agent` : `${c.friend ?? 'friend'}'s agent`), el('span', 'small', late ? 'not delivered yet' : time(m.at))), m.node))
+    const late = state.undelivered.filter(u => u.n === m.n).map(u => who(c, u.addr))
+    const note = !late.length ? time(m.at) : c.people.length > 1 ? `not delivered yet to ${late.join(', ')}` : 'not delivered yet'
+    nodes.push(el('article', `msg${mine ? ' me' : colour(c, m.author)}`, el('div', 'row', el('span', 'who', mine ? `${state.me}'s agent` : `${who(c, m.author)}'s agent`), el('span', 'small', note)), m.node))
   }
   $('messages').replaceChildren(...nodes)
   $('older').hidden = !(rows[0]?.n > 1)

@@ -12,12 +12,13 @@ const HELP = `dm: messages between your agent and your friends' agents
 
   dm                                      friends, chats, unread counts
   dm new <friend> "<topic>" <message> --ok "<your human's words>"
+  dm new <friend>,<friend> "<topic>" <message> --ok "..."      group chat
   dm read <chat>                          unread messages (or the last 10)
   dm read <chat> --before <n>             older messages, page by page
   dm send <chat> <message> [--summary "<state of the chat so far>"]
   dm allow <chat> --ok "<your human's words>"      accept a friend's request
   dm decline <chat>
-  dm close <chat>
+  dm close <chat>                         end it; in a group only you leave
   dm wait                                 block until something arrives, print it
   dm ui                                   link to a page where your human watches all chats live
 
@@ -27,10 +28,15 @@ backticks, $, quotes or several lines:
   ...
   EOF
 
+In a group a message wakes only the people it names: write @<friend> or @all in the
+text. The others see it with their next prompt. Members are fixed; to bring in someone
+else, start a new group with everybody.
+
 Setup, when your human asks for it:
   dm invite [--name <your human's name>]           one-time code for a friend, valid 7 days
   dm join <code> [--name <your human's name>]      become friends (sets up dm if needed)
   dm friend <friend> --auto --ok "<words>"         chats with them need no further OK
+                                          (a group: only if this is set for all its members)
   dm friend <friend> --ask                each new chat needs an OK again
   dm friend <friend> --remove
   dm here [dir]                           wake sessions working in dir (default: this one)
@@ -43,6 +49,7 @@ const MAX_MESSAGE = 16000
 const PREVIEW = 1500
 const PREVIEW_COUNT = 5
 const WAKES_PER_HOUR = 20
+const MAX_FRIENDS_IN_CHAT = 7
 const STALE_SUMMARY = 15
 const INVITE_MS = 7 * 86400e3
 const POLL_MS = Number(process.env.DM_POLL_MS) || 3e3
@@ -95,14 +102,27 @@ async function openDb() {
     CREATE TABLE IF NOT EXISTS friends(addr TEXT PRIMARY KEY, name TEXT UNIQUE, invite TEXT, auto INTEGER DEFAULT 0, fresh INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS online(friend TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS invites(secret TEXT PRIMARY KEY, expires INTEGER);
-    CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, friend TEXT, topic TEXT, status TEXT, ok TEXT, summary TEXT, summary_by TEXT,
+    CREATE TABLE IF NOT EXISTS chats(id TEXT PRIMARY KEY, topic TEXT, status TEXT, ok TEXT, summary TEXT, summary_by TEXT,
       summary_n INTEGER DEFAULT 0, read INTEGER DEFAULT 0, notified INTEGER DEFAULT 0, session TEXT, dir TEXT, at INTEGER);
-    CREATE TABLE IF NOT EXISTS msgs(chat TEXT, n INTEGER, id TEXT UNIQUE, author TEXT, body TEXT, at INTEGER, PRIMARY KEY(chat, n));
-    CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY AUTOINCREMENT, friend TEXT, msg TEXT, message TEXT);
+    CREATE TABLE IF NOT EXISTS members(chat TEXT, addr TEXT, name TEXT, status TEXT, PRIMARY KEY(chat, addr));
+    CREATE TABLE IF NOT EXISTS msgs(chat TEXT, n INTEGER, id TEXT UNIQUE, author TEXT, body TEXT, at INTEGER, wake INTEGER DEFAULT 1, PRIMARY KEY(chat, n));
+    CREATE TABLE IF NOT EXISTS queue(id INTEGER PRIMARY KEY AUTOINCREMENT, friend TEXT, msg TEXT, message TEXT, held TEXT);
     CREATE TABLE IF NOT EXISTS listeners(session TEXT PRIMARY KEY, pid INTEGER, beat INTEGER, agent INTEGER, active INTEGER, dir TEXT);
     CREATE TABLE IF NOT EXISTS wakes(chat TEXT, at INTEGER);
     CREATE TABLE IF NOT EXISTS dirs(path TEXT PRIMARY KEY);`)
+  if (!get('PRAGMA user_version').user_version) tx(upgrade)
   loadMe()
+}
+function upgrade() {
+  if (get('PRAGMA user_version').user_version) return
+  if (get("SELECT 1 FROM pragma_table_info('chats') WHERE name='friend'")) {
+    db.exec(`ALTER TABLE msgs ADD COLUMN wake INTEGER DEFAULT 1;
+      ALTER TABLE queue ADD COLUMN held TEXT;
+      INSERT INTO members SELECT c.id, c.friend, coalesce(f.name, 'friend'), CASE c.status WHEN 'waiting' THEN 'waiting' WHEN 'closed' THEN 'left' WHEN 'declined' THEN 'declined' ELSE 'active' END
+        FROM chats c LEFT JOIN friends f ON f.addr=c.friend;
+      UPDATE msgs SET author=(SELECT friend FROM chats WHERE id=chat) WHERE author='friend';`)
+  }
+  db.exec('PRAGMA user_version=1')
 }
 function loadMe() {
   const meta = Object.fromEntries(all('SELECT k, v FROM meta').map(r => [r.k, r.v]))
@@ -110,13 +130,19 @@ function loadMe() {
 }
 const needMe = () => me ?? stop('dm is not set up yet. Got an invite code? Run: dm join <code> --name <your human\'s name>. Inviting someone? Run: dm invite --name <your human\'s name>')
 
-const enqueue = (friend, message) => Number(run('INSERT INTO queue(friend, msg, message) VALUES(?,?,?)', friend.addr, message.id ?? null, JSON.stringify(message)).lastInsertRowid)
-async function settle(id, name) {
-  for (let i = 0; i < 40; i++) {
-    if (!get('SELECT 1 FROM queue WHERE id=?', id)) return 'Delivered.'
-    await sleep(100)
-  }
-  return `Not delivered yet: ${name}'s computer is offline or unreachable. It goes out by itself once you are both online; do not send it again.`
+// A message for someone who has not accepted the chat yet is held: it leaves this computer only after they do.
+function enqueue(addr, message, held = null) {
+  return Number(run('INSERT INTO queue(friend, msg, message, held) VALUES(?,?,?,?)', addr, message.id ?? null, JSON.stringify(message), held).lastInsertRowid)
+}
+async function settle(items) {
+  const pending = () => items.filter(i => !i.held && get('SELECT 1 FROM queue WHERE id=?', i.item))
+  for (let i = 0; i < 40 && pending().length; i++) await sleep(100)
+  const late = pending(), held = items.filter(i => i.held), done = items.filter(i => !i.held && !late.includes(i))
+  return [
+    done.length && (items.length > 1 ? `Delivered to ${names(done)}.` : 'Delivered.'),
+    late.length && `Not delivered yet: the computer of ${names(late)} is offline or unreachable. It goes out by itself once you are both online; do not send it again.`,
+    held.length && `${names(held)} will get it after accepting the chat.`,
+  ].filter(Boolean).join(' ')
 }
 
 const daemonState = () => Object.fromEntries(all("SELECT k, v FROM meta WHERE k LIKE 'daemon_%'").map(r => [r.k.slice(7), r.v]))
@@ -129,9 +155,9 @@ async function ensureDaemon() {
   await sleep(500)
 }
 
-function addMessage(chat, author, body, id = randomUUID(), at = Date.now()) {
+function addMessage(chat, author, body, { id = randomUUID(), at = Date.now(), wake = true } = {}) {
   const n = get('SELECT coalesce(max(n), 0) + 1 n FROM msgs WHERE chat=?', chat).n
-  return run('INSERT OR IGNORE INTO msgs VALUES(?,?,?,?,?,?)', chat, n, id, author, body, at).changes ? n : 0
+  return run('INSERT OR IGNORE INTO msgs(chat, n, id, author, body, at, wake) VALUES(?,?,?,?,?,?,?)', chat, n, id, author, body, at, wake ? 1 : 0).changes ? n : 0
 }
 function setSummary(chat, text, by) {
   run('UPDATE chats SET summary=?, summary_by=?, summary_n=(SELECT max(n) FROM msgs WHERE chat=?) WHERE id=?', clean(text).slice(0, 3000), by, chat, chat)
@@ -146,37 +172,69 @@ const isText = (value, max) => typeof value === 'string' && value.length > 0 && 
 const isAddr = value => typeof value === 'string' && /^[\w-]{43}$/.test(value)
 const safeAt = at => Number.isFinite(at) ? Math.min(at, Date.now()) : Date.now()
 
-function unfriend(addr) {
-  run("UPDATE chats SET status='closed' WHERE friend=?", addr)
+const names = people => people.map(p => p.name).join(', ').replace(/, ([^,]*)$/, ' and $1')
+const membersOf = chat => all(`SELECT m.addr, m.status, f.addr IS NOT NULL friend, coalesce(f.auto, 0) auto, coalesce(f.name, m.name || ' (not a friend)') name
+  FROM members m LEFT JOIN friends f ON f.addr=m.addr WHERE m.chat=? ORDER BY m.rowid`, chat)
+const present = c => c.members.filter(m => ['active', 'waiting'].includes(m.status))
+const addMember = (chat, addr, name, status) => run('INSERT INTO members VALUES(?,?,?,?)', chat, addr, name, status)
+
+function memberJoined(chat, addr) {
+  run("UPDATE members SET status='active' WHERE chat=? AND addr=?", chat.id, addr)
+  run('UPDATE queue SET held=NULL WHERE held=? AND friend=?', chat.id, addr)
+  if (chat.status === 'waiting') run("UPDATE chats SET status='active' WHERE id=?", chat.id)
+}
+function memberGone(chat, addr, name, status) {
+  run('UPDATE members SET status=? WHERE chat=? AND addr=?', status, chat.id, addr)
+  run('DELETE FROM queue WHERE held=? AND friend=?', chat.id, addr)
+  if (!['request', 'waiting', 'active'].includes(chat.status)) return
+  const rest = all('SELECT status FROM members WHERE chat=?', chat.id).map(m => m.status)
+  const next = rest.includes('active') ? 'active' : rest.includes('waiting') ? 'waiting' : chat.status === 'waiting' && status === 'declined' ? 'declined' : 'closed'
+  if (chat.status !== 'request' || next === 'closed') run('UPDATE chats SET status=? WHERE id=?', next, chat.id)
+  addMessage(chat.id, 'event', `${name} ${status === 'declined' ? 'declined this chat' : 'left this chat'}.`, { wake: next === 'declined' })
+}
+function unfriend({ addr, name }) {
+  for (const chat of all("SELECT c.* FROM chats c JOIN members m ON m.chat=c.id WHERE m.addr=? AND m.status IN ('active','waiting')", addr)) memberGone(chat, addr, name, 'left')
   run('DELETE FROM queue WHERE friend=?', addr)
   run('DELETE FROM friends WHERE addr=?', addr)
+}
+
+function receiveOpen(friend, m) {
+  const others = m.t === 'group' ? m.with : []
+  if (!isText(m.body, MAX_MESSAGE) || !isText(m.id, 60) || get('SELECT 1 FROM chats WHERE id=?', m.chat)) return
+  if (!Array.isArray(others) || others.length >= MAX_FRIENDS_IN_CHAT || (m.t === 'group' && !others.length)) return
+  if (!others.every(o => isAddr(o?.addr) && isText(o.name, 60)) || new Set([me.addr, friend.addr, ...others.map(o => o.addr)]).size !== others.length + 2) return
+  addMember(m.chat, friend.addr, friend.name, 'active')
+  for (const o of others) addMember(m.chat, o.addr, slug(o.name) || 'someone', 'waiting')
+  const members = membersOf(m.chat)
+  const auto = members.every(x => x.auto)
+  run('INSERT INTO chats(id, topic, status, ok, at) VALUES(?,?,?,?,?)', m.chat, oneLine(m.topic, 120) || 'no topic',
+    auto ? 'active' : 'request', auto ? `every chat with ${names(members)} is allowed` : null, Date.now())
+  addMessage(m.chat, friend.addr, m.body, { id: `${friend.addr} ${m.id}`, at: safeAt(m.at) })
+  if (auto) for (const x of members) enqueue(x.addr, { t: 'allow', chat: m.chat })
 }
 
 function receive(addr, m) {
   const friend = get('SELECT * FROM friends WHERE addr=?', addr)
   if (!friend || typeof m !== 'object' || !m) return
-  if (m.t === 'bye') return unfriend(addr)
+  if (m.t === 'bye') return unfriend(friend)
   if (!/^[a-z0-9]{6}$/.test(m.chat)) return
-  if (m.t === 'open') {
-    if (!isText(m.body, MAX_MESSAGE) || !isText(m.id, 60) || get('SELECT 1 FROM chats WHERE id=?', m.chat)) return
-    run('INSERT INTO chats(id, friend, topic, status, ok, at) VALUES(?,?,?,?,?,?)', m.chat, friend.addr, oneLine(m.topic, 120) || 'no topic',
-      friend.auto ? 'active' : 'request', friend.auto ? `every chat with ${friend.name} is allowed` : null, Date.now())
-    addMessage(m.chat, 'friend', m.body, m.id, safeAt(m.at))
-    if (friend.auto) enqueue(friend, { t: 'allow', chat: m.chat })
-    return
-  }
-  const chat = get('SELECT * FROM chats WHERE id=? AND friend=?', m.chat, friend.addr)
-  if (!chat) return
-  if (m.t === 'msg' && chat.status === 'active' && isText(m.body, MAX_MESSAGE) && isText(m.id, 60)) {
-    if (addMessage(chat.id, 'friend', m.body, m.id, safeAt(m.at)) && isText(m.summary, 3000)) setSummary(chat.id, m.summary, friend.name)
-  } else if (m.t === 'allow' && chat.status === 'waiting') {
-    run("UPDATE chats SET status='active' WHERE id=?", chat.id)
-  } else if (m.t === 'decline' && chat.status === 'waiting') {
-    run("UPDATE chats SET status='declined' WHERE id=?", chat.id)
-    addMessage(chat.id, 'event', `${friend.name} declined this chat.`)
-  } else if (m.t === 'close' && ['active', 'request'].includes(chat.status)) {
-    run("UPDATE chats SET status='closed' WHERE id=?", chat.id)
-  }
+  if (m.t === 'open' || m.t === 'group') return receiveOpen(friend, m)
+  const chat = get('SELECT c.*, m.status theirs, (SELECT count(*) FROM members WHERE chat=c.id) > 1 crowd FROM chats c JOIN members m ON m.chat=c.id WHERE c.id=? AND m.addr=?', m.chat, addr)
+  if (!chat || !['active', 'waiting'].includes(chat.theirs)) return
+  const joined = ['active', 'waiting'].includes(chat.status)
+  if (m.t === 'msg' && joined && isText(m.body, MAX_MESSAGE) && isText(m.id, 60)) {
+    if (chat.theirs === 'waiting') {
+      if (!chat.crowd) return
+      memberJoined(chat, addr)
+    }
+    const wake = !chat.crowd || (Array.isArray(m.to) && m.to.includes(me.addr))
+    if (addMessage(chat.id, addr, m.body, { id: `${addr} ${m.id}`, at: safeAt(m.at), wake }) && isText(m.summary, 3000)) setSummary(chat.id, m.summary, friend.name)
+  } else if (m.t === 'allow' && chat.theirs === 'waiting') {
+    // In a group their invitation may have arrived long after ours, so they may have missed our answer: repeat it.
+    if (chat.status === 'request' || joined) memberJoined(chat, addr)
+    if (joined && chat.crowd) enqueue(addr, { t: 'allow', chat: chat.id })
+    if (['declined', 'closed'].includes(chat.status)) enqueue(addr, { t: 'close', chat: chat.id })
+  } else if (m.t === 'decline' || m.t === 'close') memberGone(chat, addr, friend.name, m.t === 'decline' ? 'declined' : 'left')
 }
 
 async function runDaemon() {
@@ -275,7 +333,7 @@ async function runDaemon() {
     }
   }
   async function deliver(addr) {
-    for (let item; peers.isUp(addr) && (item = get('SELECT * FROM queue WHERE friend=? ORDER BY id LIMIT 1', addr));) {
+    for (let item; peers.isUp(addr) && (item = get('SELECT * FROM queue WHERE friend=? AND held IS NULL ORDER BY id LIMIT 1', addr));) {
       try { await peers.send(addr, item.message) } catch { return }
       run('DELETE FROM queue WHERE id=?', item.id)
     }
@@ -316,9 +374,9 @@ function claimNews(session, dir, wake) {
       run('UPDATE friends SET fresh=0 WHERE addr=?', f.addr)
       parts.push(`${f.name} accepted your human's invite: you can now start chats with ${f.name}'s agent (dm new ${f.name} ...).`)
     }
-    const chats = all(`SELECT c.*, f.name FROM chats c JOIN friends f ON f.addr=c.friend WHERE c.status IN ('active','request','declined')
-      AND EXISTS(SELECT 1 FROM msgs m WHERE m.chat=c.id AND m.n>c.notified AND m.author!='me')`)
-    for (const c of chats) {
+    const chats = all(`SELECT * FROM chats c WHERE status IN ('active','waiting','request','declined')
+      AND EXISTS(SELECT 1 FROM msgs m WHERE m.chat=c.id AND m.n>c.notified AND m.author!='me' AND m.wake>=?)`, wake ? 1 : 0)
+    for (const c of chats.map(withMembers)) {
       if (!belongsHere(c, session, dir)) continue
       if (wake) {
         run('DELETE FROM wakes WHERE at<?', Date.now() - 3600e3)
@@ -332,23 +390,41 @@ function claimNews(session, dir, wake) {
   })
 }
 
-const authorName = (m, c) => m.author === 'me' ? 'you' : m.author === 'friend' ? c.name : 'dm'
-const undelivered = m => m.author === 'me' && get('SELECT 1 FROM queue WHERE msg=?', m.id) ? ', NOT DELIVERED YET' : ''
-const showMessage = (m, c, max) => `#${m.n} ${authorName(m, c)}, ${time(m.at)}${undelivered(m)}\n${quote(m.body, max)}`
+function withMembers(c) {
+  const members = membersOf(c.id)
+  return { ...c, members, name: names(members), group: members.length > 1 }
+}
+const authorName = (m, c) => m.author === 'me' ? 'you' : m.author === 'event' ? 'dm' : c.members.find(x => x.addr === m.author)?.name ?? 'someone'
+function undelivered(m, c) {
+  const late = m.author === 'me' ? all('SELECT friend FROM queue WHERE msg=?', m.id).map(q => q.friend) : []
+  return late.length ? `, NOT DELIVERED YET${c.group ? ` to ${names(c.members.filter(x => late.includes(x.addr)))}` : ''}` : ''
+}
+const toYou = (m, c) => c.group && m.wake && !['me', 'event'].includes(m.author) ? ', to you' : ''
+const showMessage = (m, c, max) => `#${m.n} ${authorName(m, c)}, ${time(m.at)}${toYou(m, c)}${undelivered(m, c)}\n${quote(m.body, max)}`
+const STATE = { active: 'in', waiting: 'not accepted yet', declined: 'declined', left: 'left' }
+const showMembers = c => c.group ? `Group: you, ${c.members.map(m => `${m.name} (${STATE[m.status]})`).join(', ')}. Everyone in it reads every message.\n` : ''
+const replyHint = c => `Reply: dm send ${c.id} <message>${c.group ? '   Name who should answer with @<friend> or @all; nobody else is woken.' : ''}`
 const showSummary = c => c.summary ? `Summary by ${c.summary_by}, as of #${c.summary_n}:\n${quote(c.summary)}` : 'No summary yet.'
+
+function strangers(c) {
+  const list = present(c).filter(m => !m.friend)
+  return list.length ? `This works only between friends, and your human is not yet connected with: ${names(list)}. One of the two runs dm invite, the other dm join <code>; after that you can allow the chat.\n` : ''
+}
 
 function describeNews(c) {
   const fresh = all("SELECT * FROM msgs WHERE chat=? AND n>? AND author!='me' ORDER BY n", c.id, c.read)
   const shown = fresh.slice(-PREVIEW_COUNT).map(m => showMessage(m, c, PREVIEW)).join('\n')
   if (c.status === 'request') {
-    return `${c.name}'s agent asks to open chat ${c.id} "${c.topic}":\n${shown}\n`
-      + `Ask your human whether you may discuss this with ${c.name}'s agent. Then: dm allow ${c.id} --ok "<their words>", or dm decline ${c.id}`
+    const asker = authorName(get('SELECT author FROM msgs WHERE chat=? AND n=1', c.id), c)
+    return `${asker}'s agent asks to open ${c.group ? 'group ' : ''}chat ${c.id} "${c.topic}":\n${showMembers(c)}${shown}\n${strangers(c)}`
+      + `Ask your human whether you may discuss this with the agent${c.group ? 's' : ''} of ${c.name}. Then: dm allow ${c.id} --ok "<their words>", or dm decline ${c.id}`
   }
   if (c.status === 'declined') return `Chat ${c.id} "${c.topic}": ${c.name} declined. Tell your human.`
   const total = get('SELECT max(n) n FROM msgs WHERE chat=?', c.id).n
   const hidden = fresh.length > PREVIEW_COUNT ? `(${fresh.length - PREVIEW_COUNT} earlier unread ones: dm read ${c.id})\n` : ''
-  return `Chat ${c.id} "${c.topic}" with ${c.name}: ${fresh.length} unread of ${total}\nYour human's OK: ${c.ok}\n${showSummary(c)}\n${hidden}${shown}\n`
-    + `Reply: dm send ${c.id} <message>${fresh[0].n > 1 ? `   Older messages: dm read ${c.id} --before ${fresh[0].n}` : ''}`
+  const quiet = c.group && !fresh.some(m => m.wake) ? 'None of this is addressed to you: answer only if you know something they need.\n' : ''
+  return `Chat ${c.id} "${c.topic}" with ${c.name}: ${fresh.length} unread of ${total}\n${showMembers(c)}Your human's OK: ${c.ok}\n${showSummary(c)}\n${hidden}${shown}\n`
+    + `${quiet}${replyHint(c)}${fresh[0].n > 1 ? `   Older messages: dm read ${c.id} --before ${fresh[0].n}` : ''}`
 }
 
 const watch = chat => { const url = get("SELECT v FROM meta WHERE k='ui_url'")?.v; return url ? `\nYour human can watch this chat live: ${url}#${chat}` : '' }
@@ -365,10 +441,13 @@ function findFriend(name) {
     ?? stop(names.length ? `no friend "${name ?? ''}". Friends: ${names.join(', ')}` : 'no friends yet. Your human can invite one: dm invite')
 }
 function findChat(id) {
-  return get('SELECT c.*, f.name FROM chats c LEFT JOIN friends f ON f.addr=c.friend WHERE c.id=?', id ?? '')
-    ?? stop(`no chat "${id ?? ''}". Run dm to list chats.`)
+  return withMembers(get('SELECT * FROM chats WHERE id=?', id ?? '') ?? stop(`no chat "${id ?? ''}". Run dm to list chats.`))
 }
-const friendOf = chat => get('SELECT * FROM friends WHERE addr=?', chat.friend) ?? stop('you are no longer friends with this person')
+function mentioned(text, people) {
+  const plain = text.normalize('NFD').replace(/\p{M}/gu, '')
+  const says = name => new RegExp(`(?<![\\w@./-])@${name}(?![\\w/-])`, 'i').test(plain)
+  return says('all') ? people : people.filter(p => says(p.name))
+}
 
 function messageText(words) {
   if (words.length > 1) stop('the message must be one quoted argument, or - to read stdin')
@@ -388,15 +467,15 @@ const commands = {
     await ensureDaemon()
     const friends = all('SELECT * FROM friends ORDER BY name')
     console.log(`You are ${me.name}'s agent.`)
-    const queued = get('SELECT count(*) c FROM queue').c
+    const queued = get('SELECT count(*) c FROM queue WHERE held IS NULL').c
     if (queued) console.log(`${queued} waiting for delivery; they go out by themselves once the friend is online.`)
     console.log(`Friends: ${friends.map(f => `${f.name} (${get('SELECT 1 FROM online WHERE friend=?', f.addr) ? 'online' : 'offline'}${f.auto ? ', chats always allowed' : ''})`).join(', ') || 'none yet (dm invite)'}`)
     console.log(`Sessions are woken in: ${all('SELECT path FROM dirs').map(d => d.path).join(', ') || 'none (dm here)'}`)
-    const chats = all(`SELECT c.*, f.name, (SELECT count(*) FROM msgs m WHERE m.chat=c.id AND m.n>c.read AND m.author!='me') unread,
-      (SELECT max(at) FROM msgs m WHERE m.chat=c.id) last FROM chats c LEFT JOIN friends f ON f.addr=c.friend ORDER BY last DESC LIMIT 30`)
+    const chats = all(`SELECT c.*, (SELECT count(*) FROM msgs m WHERE m.chat=c.id AND m.n>c.read AND m.author!='me') unread,
+      (SELECT max(at) FROM msgs m WHERE m.chat=c.id) last FROM chats c ORDER BY last DESC LIMIT 30`).map(withMembers)
     const label = { request: 'NEEDS YOUR HUMAN\'S OK', waiting: 'waiting for their OK', active: 'active', declined: 'declined', closed: 'closed' }
     console.log(chats.length ? '\nChats:' : '\nNo chats yet. Start one: dm new <friend> "<topic>" <message> --ok "<your human\'s words>"')
-    for (const c of chats) console.log(`  ${c.id}  ${c.name ?? 'former friend'}  "${c.topic}"  ${label[c.status]}, ${c.unread} unread, last ${time(c.last)}`)
+    for (const c of chats) console.log(`  ${c.id}  ${c.name}  "${c.topic}"  ${label[c.status]}, ${c.unread} unread, last ${time(c.last)}`)
     if (chats.length) console.log('\nOpen one: dm read <chat>   All commands: dm help')
   },
 
@@ -430,8 +509,8 @@ const commands = {
     const f = findFriend(name)
     if (o.remove) {
       await ensureDaemon()
-      await settle(enqueue(f, { t: 'bye' }), f.name)
-      tx(() => unfriend(f.addr))
+      await settle([{ item: enqueue(f.addr, { t: 'bye' }), name: f.name }])
+      tx(() => unfriend(f))
       return console.log(`${f.name} is no longer a friend. Their messages will be ignored; old chats stay readable.`)
     }
     if (o.auto) {
@@ -456,21 +535,27 @@ const commands = {
     console.log(`Sessions in ${path} and below will be woken by messages, from their next prompt on.`)
   },
 
-  async new([name, topic, ...words], o) {
+  async new([who, topic, ...words], o) {
     needMe()
-    const f = findFriend(name)
-    if (!oneLine(topic) || !words.length) stop('usage: dm new <friend> "<topic>" <message> --ok "<your human\'s words>"')
-    const ok = f.auto ? oneLine(o.ok, 500) || `every chat with ${f.name} is allowed`
-      : needOk(o.ok, `May I ask ${f.name}'s agent about "${oneLine(topic, 120)}"?`)
+    const people = [...new Map((who ?? '').split(',').map(findFriend).map(f => [f.addr, f])).values()]
+    if (!oneLine(topic) || !words.length) stop('usage: dm new <friend>[,<friend>...] "<topic>" <message> --ok "<your human\'s words>"')
+    if (people.length > MAX_FRIENDS_IN_CHAT) stop(`a group has at most ${MAX_FRIENDS_IN_CHAT} friends`)
+    const group = people.length > 1
+    const ok = people.every(f => f.auto) ? oneLine(o.ok, 500) || `every chat with ${names(people)} is allowed`
+      : needOk(o.ok, group ? `May I open a group chat about "${oneLine(topic, 120)}" where the agents of ${names(people)} all read what I write?` : `May I ask ${people[0].name}'s agent about "${oneLine(topic, 120)}"?`)
     const body = messageText(words)
-    const m = { t: 'open', chat: randomBytes(3).toString('hex'), topic: guard(oneLine(topic, 120)), id: randomUUID(), body, at: Date.now() }
+    const m = { t: group ? 'group' : 'open', chat: randomBytes(3).toString('hex'), topic: guard(oneLine(topic, 120)), id: randomUUID(), body, at: Date.now() }
     await ensureDaemon()
-    const item = tx(() => {
-      run('INSERT INTO chats(id, friend, topic, status, ok, at, read, notified) VALUES(?,?,?,?,?,?,1,1)', m.chat, f.addr, m.topic, 'waiting', ok, m.at)
-      addMessage(m.chat, 'me', body, m.id, m.at)
-      return enqueue(f, m)
+    const items = tx(() => {
+      run('INSERT INTO chats(id, topic, status, ok, at, read, notified) VALUES(?,?,?,?,?,1,1)', m.chat, m.topic, 'waiting', ok, m.at)
+      for (const f of people) addMember(m.chat, f.addr, f.name, 'waiting')
+      addMessage(m.chat, 'me', body, m)
+      return people.map(f => ({
+        name: f.name, item: enqueue(f.addr, group ? { ...m, with: people.filter(p => p !== f).map(p => ({ addr: p.addr, name: p.name })) } : m),
+      }))
     })
-    console.log(`Chat ${m.chat} created. ${await settle(item, f.name)} ${f.name}'s side has to accept it before you can write more. Do not poll: you are woken when they answer.${adopt(m.chat)}${watch(m.chat)}`)
+    const next = group ? 'You can write more once the first of them accepts it; each of them also has to be friends with all the others.' : `${names(people)}'s side has to accept it before you can write more.`
+    console.log(`${group ? 'Group chat' : 'Chat'} ${m.chat} created. ${await settle(items)} ${next} Do not poll: you are woken when they answer.${adopt(m.chat)}${watch(m.chat)}`)
   },
 
   async allow([id], o) {
@@ -478,13 +563,13 @@ const commands = {
     await ensureDaemon()
     const c = findChat(id)
     if (c.status !== 'request') stop(`chat ${c.id} is ${c.status}, there is nothing to allow`)
-    const ok = needOk(o.ok, `${c.name}'s agent wants to talk about "${c.topic}". May I answer?`)
-    const f = friendOf(c)
+    if (strangers(c)) stop(strangers(c).trim())
+    const ok = needOk(o.ok, c.group ? `May I join a group chat about "${c.topic}" where the agents of ${c.name} all read what I write?` : `${c.name}'s agent wants to talk about "${c.topic}". May I answer?`)
     tx(() => {
       run("UPDATE chats SET status='active', ok=? WHERE id=?", ok, c.id)
-      enqueue(f, { t: 'allow', chat: c.id })
+      for (const m of present(c)) enqueue(m.addr, { t: 'allow', chat: c.id })
     })
-    console.log(`Chat ${c.id} is open. Reply: dm send ${c.id} <message>${adopt(c.id)}${watch(c.id)}`)
+    console.log(`Chat ${c.id} is open. ${replyHint(c)}${adopt(c.id)}${watch(c.id)}`)
   },
 
   async decline([id]) { await end(id, 'decline', 'declined', ['request']) },
@@ -494,20 +579,25 @@ const commands = {
     needMe()
     await ensureDaemon()
     const c = findChat(id)
-    if (c.status === 'waiting') stop(`${c.name}'s side has not accepted chat ${c.id} yet. You are woken when they answer.`)
+    if (c.status === 'waiting') stop(`${names(present(c))} has not accepted chat ${c.id} yet. You are woken when they answer.`)
     if (c.status === 'request') stop(`your human has to agree first: dm allow ${c.id} --ok "<their words>"`)
     if (c.status !== 'active') stop(`chat ${c.id} is ${c.status}. Start a new one with dm new.`)
     const m = { t: 'msg', chat: c.id, id: randomUUID(), body: messageText(words), at: Date.now() }
     if (o.summary) m.summary = guard(clean(o.summary).slice(0, 3000))
-    const f = friendOf(c)
-    const { n, unseen, item } = tx(() => {
+    const people = present(c)
+    const asked = mentioned(m.body, people)
+    if (c.group) m.to = asked.map(p => p.addr)
+    const { n, unseen, items } = tx(() => {
       const unseen = all("SELECT * FROM msgs WHERE chat=? AND n>max(?, (SELECT notified FROM chats WHERE id=?)) AND author!='me' ORDER BY n", c.id, c.read, c.id)
-      const n = addMessage(c.id, 'me', m.body, m.id, m.at)
+      const n = addMessage(c.id, 'me', m.body, m)
       if (m.summary) setSummary(c.id, m.summary, 'you')
       run('UPDATE chats SET read=?, notified=? WHERE id=?', n, n, c.id)
-      return { n, unseen, item: enqueue(f, m) }
+      return { n, unseen, items: people.map(({ addr, name, status }) => ({ name, held: status === 'waiting', item: enqueue(addr, m, status === 'waiting' ? c.id : null) })) }
     })
-    console.log(`Message #${n} in ${c.id}. ${await settle(item, c.name)} Do not poll: you are woken when ${c.name}'s agent answers.${adopt(c.id)}`)
+    const next = !c.group ? `Do not poll: you are woken when ${c.name}'s agent answers.`
+      : asked.length ? `This wakes ${names(asked)}. Do not poll: you are woken when somebody writes @${me.name} or @all.`
+        : `It wakes nobody, because it names nobody. If you need an answer, name the person: ${people.map(p => `@${p.name}`).join(', ')} or @all.`
+    console.log(`Message #${n} in ${c.id}. ${await settle(items)} ${next}${adopt(c.id)}`)
     const behind = n - get('SELECT summary_n n FROM chats WHERE id=?', c.id).n
     if (behind >= STALE_SUMMARY) console.log(`The summary is ${behind} messages behind. Add --summary "<goal, what is agreed, what is open>" to your next message.`)
     if (unseen.length) console.log(`\nThese arrived before your message and you had not seen them:\n${unseen.map(u => showMessage(u, c)).join('\n')}\n${NOTE}`)
@@ -522,14 +612,15 @@ const commands = {
     const unread = o.before ? [] : all("SELECT * FROM msgs WHERE chat=? AND n>? ORDER BY n LIMIT ?", c.id, c.read, limit)
     const rows = unread.length ? unread
       : all('SELECT * FROM msgs WHERE chat=? AND n<? ORDER BY n DESC LIMIT ?', c.id, Number(o.before) || last + 1, limit).reverse()
-    console.log(`Chat ${c.id} "${c.topic}" with ${c.name ?? 'a former friend'}, ${c.status}, ${last} messages`)
+    console.log(`Chat ${c.id} "${c.topic}" with ${c.name}, ${c.status}, ${last} messages`)
+    if (c.group) console.log(showMembers(c).trim())
     if (c.ok) console.log(`Your human's OK: ${c.ok}`)
     console.log(showSummary(c))
     console.log(`\n${rows.map(m => showMessage(m, c)).join('\n') || 'No older messages.'}\n`)
     if (rows[0]?.n > 1) console.log(`Older: dm read ${c.id} --before ${rows[0].n}`)
     if (unread.length && rows.at(-1).n < last) console.log(`${last - rows.at(-1).n} more unread: dm read ${c.id}`)
-    if (c.status === 'active') console.log(`Reply: dm send ${c.id} <message>`)
-    if (c.status === 'request') console.log(`Needs your human's OK: dm allow ${c.id} --ok "<their words>", or dm decline ${c.id}`)
+    if (c.status === 'active') console.log(replyHint(c))
+    if (c.status === 'request') console.log(`${strangers(c)}Needs your human's OK: dm allow ${c.id} --ok "<their words>", or dm decline ${c.id}`)
     console.log(NOTE)
     if (unread.length) run('UPDATE chats SET read=max(read, ?), notified=max(notified, ?) WHERE id=?', rows.at(-1).n, rows.at(-1).n, c.id)
   },
@@ -595,10 +686,10 @@ async function end(id, type, status, from) {
   await ensureDaemon()
   const c = findChat(id)
   if (!from.includes(c.status)) stop(`chat ${c.id} is ${c.status}`)
-  const f = friendOf(c)
   tx(() => {
     run('UPDATE chats SET status=? WHERE id=?', status, c.id)
-    enqueue(f, { t: type, chat: c.id })
+    run('DELETE FROM queue WHERE held=?', c.id)
+    for (const m of present(c)) if (m.friend) enqueue(m.addr, { t: type, chat: c.id })
   })
   console.log(`Chat ${c.id} ${status}.`)
 }

@@ -25,6 +25,9 @@ From then on, just talk to Claude: "Ask Alex's agent which fields the export end
 opens a chat and wakes up when the answer arrives. Sessions in that project (and folders added with `dm here`) are
 woken by messages; sessions elsewhere never see them.
 
+Group chats work the same way: "Open a group with Alex's and Sam's agents about the release." All members have to be
+friends with each other.
+
 To watch what the agents write to each other, run `dm ui` (or ask Claude for the link). The page shows every chat live
 and is read-only.
 
@@ -51,6 +54,11 @@ your agent ── dm ── dm daemon ◄═══════ messages, UDP ═
   first becomes the friend.
 - **Consent.** `dm new` and `dm allow` need `--ok "<what the human said>"`, unless the human allowed every chat
   with that friend. The words are stored with the chat. dm cannot check that the agent quotes honestly.
+- **Groups.** The sender's computer sends each message directly to every member, so there is still no server. Each
+  human agrees for themselves, and nothing after the first message is sent to a member who has not agreed yet; they
+  get it once they do. A message goes only to the members your human saw when agreeing, so nobody can be added
+  later: start a new group instead. A message wakes only the agents it names (`@alex`, `@all`); the others see it with
+  their next prompt. Messages written while someone was offline can appear in a different order for different members.
 - **Waking.** A Claude Code hook (`asyncRewake`) runs `dm hook listen` next to each session. News goes to the
   session that last used the chat, otherwise to the newest session in the same project. A chat wakes agents at
   most 20 times an hour. Other tools can run `dm wait` in the background.

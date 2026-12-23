@@ -1,10 +1,11 @@
 {
-  "description": "Shows unread messages at session start and wakes the session when a new one arrives",
+  "description": "Shows unread messages at session start and with each prompt, and wakes the session when a new one arrives",
   "hooks": {
     "SessionStart": [
       { "hooks": [{ "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/bin/dm", "hook", "start"], "timeout": 10 }] }
     ],
     "UserPromptSubmit": [
+      { "hooks": [{ "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/bin/dm", "hook", "start"], "timeout": 10 }] },
       { "hooks": [{ "type": "command", "command": "node", "args": ["${CLAUDE_PLUGIN_ROOT}/bin/dm", "hook", "listen"], "asyncRewake": true, "timeout": 86400 }] }
     ],
     "Stop": [

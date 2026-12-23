@@ -15,11 +15,10 @@ export function startUi({ db, host, port, key, onListen }) {
 
   const overview = () => ({
     me: get("SELECT v FROM meta WHERE k='name'").v,
-    chats: all(`SELECT c.id, c.topic, c.status, c.ok, c.summary, c.summary_by summaryBy, f.name friend, o.friend IS NOT NULL online,
-      m.body preview, m.author lastBy, m.at last
-      FROM chats c LEFT JOIN friends f ON f.addr=c.friend LEFT JOIN online o ON o.friend=c.friend
+    chats: all(`SELECT c.id, c.topic, c.status, c.ok, c.summary, c.summary_by summaryBy, m.body preview, m.author lastBy, m.at last FROM chats c
       LEFT JOIN msgs m ON m.chat=c.id AND m.n=(SELECT max(n) FROM msgs WHERE chat=c.id) ORDER BY m.at DESC`)
-      .map(c => ({ ...c, preview: c.preview?.slice(0, 120) })),
+      .map(c => ({ ...c, preview: c.preview?.slice(0, 120), people: all(`SELECT m.addr, m.status, coalesce(f.name, m.name || ' (not a friend)') name, o.friend IS NOT NULL online
+        FROM members m LEFT JOIN friends f ON f.addr=m.addr LEFT JOIN online o ON o.friend=m.addr WHERE m.chat=? ORDER BY m.rowid`, c.id) })),
   })
   const page = (chat, before, limit) => all('SELECT n, author, body, at FROM msgs WHERE chat=? AND n<? ORDER BY n DESC LIMIT ?', chat, before, limit).reverse()
 
@@ -27,7 +26,7 @@ export function startUi({ db, host, port, key, onListen }) {
     const fresh = client.last === null ? page(client.chat, Number.MAX_SAFE_INTEGER, FIRST)
       : all('SELECT n, author, body, at FROM msgs WHERE chat=? AND n>? ORDER BY n', client.chat, client.last)
     client.last = fresh.at(-1)?.n ?? client.last ?? 0
-    const state = { ...overview(), undelivered: all('SELECT m.n FROM queue q JOIN msgs m ON m.id=q.msg WHERE m.chat=?', client.chat).map(r => r.n) }
+    const state = { ...overview(), undelivered: all('SELECT m.n, q.friend addr FROM queue q JOIN msgs m ON m.id=q.msg WHERE m.chat=?', client.chat) }
     const text = JSON.stringify(state)
     if (text === client.sent && !fresh.length) return
     client.sent = text
